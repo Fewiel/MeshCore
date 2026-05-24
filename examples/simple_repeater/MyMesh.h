@@ -252,4 +252,25 @@ public:
 #if defined(USE_SX1262) || defined(USE_SX1268)
   void setRxBoostedGain(bool enable) override;
 #endif
+// __MCML_BOT_PATCH__
+  // #test channel bot - decrypt PSK-shared channel + auto-reply with path/SNR
+public:
+  int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
+  void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data, size_t len) override;
+  void initTestChannelFromPsk(const char* psk_hex);
+private:
+  mesh::GroupChannel _test_channel;
+  bool _test_channel_valid = false;
+  uint32_t _last_bot_reply_ms = 0;
+// __MCML_BOT_V5_H__
+  // Additional public channels the bot can publish to (no auto-reply on these,
+  // only on _test_channel). External daemons drive these via the 'pub' CLI command.
+  mesh::GroupChannel _warnings_channel;
+  bool _warnings_channel_valid = false;
+  mesh::GroupChannel _wetter_channel;
+  bool _wetter_channel_valid = false;
+  // Generic helper - replaces initTestChannelFromPsk's body, reused for all 3.
+  void initChannelFromPsk(mesh::GroupChannel& dest, bool& valid, const char* psk_hex, const char* label);
+
+
 };

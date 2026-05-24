@@ -1,5 +1,7 @@
 #include "MyMesh.h"
 #include <algorithm>
+// __MCML_V6_FWD__
+static bool _bot_parseHex(const char* hex, uint8_t* out, size_t out_len);
 
 /* ------------------------------ Config -------------------------------- */
 
@@ -919,7 +921,31 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 }
 
 void MyMesh::begin(FILESYSTEM *fs) {
-  mesh::Mesh::begin();
+    mesh::Mesh::begin();
+#ifdef TEST_CHAN_PSK_HEX
+  initTestChannelFromPsk(TEST_CHAN_PSK_HEX);
+#endif
+#ifdef WARN_CHAN_PSK_HEX
+  initChannelFromPsk(_warnings_channel, _warnings_channel_valid, WARN_CHAN_PSK_HEX, "warnings");
+#endif
+#ifdef WETTER_CHAN_PSK_HEX
+  initChannelFromPsk(_wetter_channel, _wetter_channel_valid, WETTER_CHAN_PSK_HEX, "wetter");
+#endif
+// __MCML_BOT_PATCH_V4_REGIONS__
+  // Register the regions our bot answers on. Without this, findMatch() returns NULL
+  // for incoming packets (the wildcard is matched by the dispatcher, but the named
+  // region of the incoming transport_codes can only be identified if it's in the
+  // region_map). flags=0 = allow-flood (we participate as a repeater for them).
+  {
+    static const char* MCML_BOT_REGIONS[] = { "de-nw", "de-west", "de-msl" };
+    for (auto* rname : MCML_BOT_REGIONS) {
+      if (!region_map.findByName(rname)) {
+        RegionEntry* r = region_map.putRegion(rname, 0);
+        if (r) r->flags = 0;
+      }
+    }
+  }
+
   _fs = fs;
   // load persisted prefs
   _cli.loadPrefs(_fs);
@@ -1166,6 +1192,96 @@ void MyMesh::clearStats() {
 }
 
 void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
+// __MCML_BOT_V5_CPP__
+  // pub <chan> <region> <text>  - publish a group text on a named channel + region scope
+  if (strncmp(command, "pub ", 4) == 0) {
+    char* p = command + 4;
+    char* sp1 = strchr(p, ' ');
+    if (!sp1) { strcpy(reply, "Err - usage: pub <chan> <region> <text>"); return; }
+    *sp1 = 0;
+    const char* chan_name = p;
+    char* sp2 = strchr(sp1 + 1, ' ');
+    if (!sp2) { strcpy(reply, "Err - usage: pub <chan> <region> <text>"); return; }
+    *sp2 = 0;
+    const char* region_name = sp1 + 1;
+    const char* text = sp2 + 1;
+    if (!*text) { strcpy(reply, "Err - empty text"); return; }
+
+    mesh::GroupChannel* ch = NULL;
+    if      (strcmp(chan_name, "test") == 0     && _test_channel_valid)     ch = &_test_channel;
+    else if (strcmp(chan_name, "warnings") == 0 && _warnings_channel_valid) ch = &_warnings_channel;
+    else if (strcmp(chan_name, "wetter") == 0   && _wetter_channel_valid)   ch = &_wetter_channel;
+    if (!ch) { sprintf(reply, "Err - unknown/invalid channel '%s'", chan_name); return; }
+
+    RegionEntry* r = region_map.findByName(region_name);
+    if (!r) { sprintf(reply, "Err - unknown region '%s'", region_name); return; }
+    TransportKey scope;
+    int nk = region_map.getTransportKeysFor(*r, &scope, 1);
+
+    uint8_t out_buf[5 + 180];
+    uint32_t ts = getRTCClock()->getCurrentTime();
+    memcpy(out_buf, &ts, 4);
+    out_buf[4] = 0;  // TXT_TYPE_PLAIN
+    const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
+    int written = snprintf((char*)&out_buf[5], sizeof(out_buf) - 5, "%s: %s", my_name, text);
+    if (written < 0) { strcpy(reply, "Err - format"); return; }
+    if (written > (int)(sizeof(out_buf) - 5 - 1)) written = (int)(sizeof(out_buf) - 5 - 1);
+
+    auto* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, *ch, out_buf, 5 + written);
+    if (!pkt) { strcpy(reply, "Err - createGroupDatagram failed"); return; }
+    if (nk > 0) sendFloodScoped(scope, pkt, 200, 1);
+    else        sendFlood(pkt, 200, 1);
+    Serial.printf("[BOT] PUB chan=%s region=%s text=\"%s\"\n", chan_name, region_name, text);
+    sprintf(reply, "OK - published %d bytes to #%s on %s", written, chan_name, region_name);
+    return;
+  }
+
+// __MCML_BOT_V6_PUB_PSK__
+  // pub-psk <psk_hex_32> <region> <text>  — publish on an ad-hoc channel derived from a PSK.
+  // 16-byte PSK as 32 hex chars; sha256(psk[0..16]) first byte = channel hash.
+  // Sender = bot's node name. Region must exist in region_map. Local-only via cmd-port.
+  if (strncmp(command, "pub-psk ", 8) == 0) {
+    char* p = command + 8;
+    char* sp1 = strchr(p, ' ');
+    if (!sp1) { strcpy(reply, "Err - usage: pub-psk <psk-hex> <region> <text>"); return; }
+    *sp1 = 0;
+    const char* psk_hex = p;
+    if (strlen(psk_hex) != 32) { sprintf(reply, "Err - PSK hex must be 32 chars (got %u)", (unsigned)strlen(psk_hex)); return; }
+    char* sp2 = strchr(sp1 + 1, ' ');
+    if (!sp2) { strcpy(reply, "Err - usage: pub-psk <psk-hex> <region> <text>"); return; }
+    *sp2 = 0;
+    const char* region_name = sp1 + 1;
+    const char* text = sp2 + 1;
+    if (!*text) { strcpy(reply, "Err - empty text"); return; }
+
+    mesh::GroupChannel ch;
+    memset(ch.secret, 0, sizeof(ch.secret));
+    if (!_bot_parseHex(psk_hex, ch.secret, 16)) { strcpy(reply, "Err - invalid PSK hex"); return; }
+    mesh::Utils::sha256(ch.hash, sizeof(ch.hash), ch.secret, 16);
+
+    RegionEntry* r = region_map.findByName(region_name);
+    if (!r) { sprintf(reply, "Err - unknown region '%s'", region_name); return; }
+    TransportKey scope;
+    int nk = region_map.getTransportKeysFor(*r, &scope, 1);
+
+    uint8_t out_buf[5 + 180];
+    uint32_t ts = getRTCClock()->getCurrentTime();
+    memcpy(out_buf, &ts, 4);
+    out_buf[4] = 0;  // TXT_TYPE_PLAIN
+    const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
+    int written = snprintf((char*)&out_buf[5], sizeof(out_buf) - 5, "%s: %s", my_name, text);
+    if (written < 0) { strcpy(reply, "Err - format"); return; }
+    if (written > (int)(sizeof(out_buf) - 5 - 1)) written = (int)(sizeof(out_buf) - 5 - 1);
+
+    auto* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, ch, out_buf, 5 + written);
+    if (!pkt) { strcpy(reply, "Err - createGroupDatagram failed"); return; }
+    if (nk > 0) sendFloodScoped(scope, pkt, 200, 1);
+    else        sendFlood(pkt, 200, 1);
+    Serial.printf("[BOT] PUB-PSK hash=%02X region=%s text=\"%s\"\n", ch.hash[0], region_name, text);
+    sprintf(reply, "OK - published %d bytes to PSK-hash=%02X on %s", written, ch.hash[0], region_name);
+    return;
+  }
+
   if (region_load_active) {
     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
       region_map = temp_map;  // copy over the temp instance as new current map
@@ -1308,3 +1424,174 @@ bool MyMesh::hasPendingWork() const {
 #endif
   return _mgr->getOutboundTotal() > 0;
 }
+
+// =====================================================================
+// __MCML_BOT_PATCH__
+//  #test-channel bot:
+//   - decrypts incoming PSK-shared channel messages
+//   - if text contains 'test'/'Test'/'ping' replies with the routing path
+//   - includes hop count and SNR for range-test convenience
+//   - rate-limited to 1 reply per 5 sec; ignores its own pong: replies
+// =====================================================================
+#include <Utils.h>
+
+static bool _bot_parseHex(const char* hex, uint8_t* out, size_t out_len) {
+  if (!hex || strlen(hex) != out_len * 2) return false;
+  for (size_t i = 0; i < out_len; i++) {
+    int hi, lo;
+    char c1 = hex[2*i], c2 = hex[2*i+1];
+    if      (c1 >= '0' && c1 <= '9') hi = c1 - '0';
+    else if (c1 >= 'a' && c1 <= 'f') hi = c1 - 'a' + 10;
+    else if (c1 >= 'A' && c1 <= 'F') hi = c1 - 'A' + 10;
+    else return false;
+    if      (c2 >= '0' && c2 <= '9') lo = c2 - '0';
+    else if (c2 >= 'a' && c2 <= 'f') lo = c2 - 'a' + 10;
+    else if (c2 >= 'A' && c2 <= 'F') lo = c2 - 'A' + 10;
+    else return false;
+    out[i] = (hi << 4) | lo;
+  }
+  return true;
+}
+
+void MyMesh::initChannelFromPsk(mesh::GroupChannel& dest, bool& valid, const char* psk_hex, const char* label) {
+  valid = false;
+  memset(dest.secret, 0, sizeof(dest.secret));
+  if (!_bot_parseHex(psk_hex, dest.secret, 16)) {
+    Serial.printf("[BOT] %s: invalid PSK (len=%u)\n", label, (unsigned)strlen(psk_hex));
+    return;
+  }
+  mesh::Utils::sha256(dest.hash, sizeof(dest.hash), dest.secret, 16);
+  valid = true;
+  Serial.printf("[BOT] %s channel ready, hash=%02X\n", label, dest.hash[0]);
+}
+
+void MyMesh::initTestChannelFromPsk(const char* psk_hex) {
+  initChannelFromPsk(_test_channel, _test_channel_valid, psk_hex, "test");
+}
+
+int MyMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) {
+  int n = 0;
+  if (_test_channel_valid     && n < max_matches && hash[0] == _test_channel.hash[0])     channels[n++] = _test_channel;
+  if (_warnings_channel_valid && n < max_matches && hash[0] == _warnings_channel.hash[0]) channels[n++] = _warnings_channel;
+  if (_wetter_channel_valid   && n < max_matches && hash[0] == _wetter_channel.hash[0])   channels[n++] = _wetter_channel;
+  return n;
+}
+
+void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data, size_t len) {
+// __MCML_BOT_PATCH_V3__
+  if (type != PAYLOAD_TYPE_GRP_TXT || len < 5) return;
+  uint8_t txt_type = data[4];
+  if ((txt_type >> 2) != 0) return;
+  data[len] = 0;
+  if (memcmp(channel.hash, _test_channel.hash, PATH_HASH_SIZE) != 0) {
+    Serial.printf("[BOT] CHAN_OBSERVE ch=%02X snr=%.1f text=\"%s\"\n",
+                  channel.hash[0], packet->getSNR(), (const char*)&data[5]);
+    return;
+  }
+  const char* full = (const char*)&data[5];
+
+  // Format is "<sender>: <body>" - split so we only trigger on the body
+  // (a sender called "TestBot" must NOT trigger on "Test") and so we can @-mention.
+  char sender[40] = {0};
+  const char* body = full;
+  const char* sep = strstr(full, ": ");
+  if (sep) {
+    size_t slen = sep - full;
+    if (slen >= sizeof(sender)) slen = sizeof(sender) - 1;
+    memcpy(sender, full, slen);
+    sender[slen] = 0;
+    body = sep + 2;
+  }
+
+  uint8_t path_count = packet->getPathHashCount();
+  char path_buf[80] = {0};
+  int p = 0;
+  for (uint8_t i = 0; i < path_count && p < (int)sizeof(path_buf) - 4; i++) {
+    p += snprintf(path_buf + p, sizeof(path_buf) - p, "%s%02X", i ? "-" : "", packet->path[i]);
+  }
+
+  // Determine which configured region this packet arrived on. Returns NULL if
+  // the packet has no transport codes (un-scoped) or no configured region matches.
+  RegionEntry* in_region = region_map.findMatch(packet, 0);
+  const char* in_region_name = (in_region && in_region->name[0]) ? in_region->name : "";
+
+  Serial.printf("[BOT] CHAN_RECV ch=%02X snr=%.1f hops=%u path=%s region=%s sender=\"%s\" body=\"%s\"\n",
+                channel.hash[0], packet->getSNR(), (unsigned)path_count, path_buf,
+                in_region_name[0] ? in_region_name : "-", sender, body);
+
+  // Always observe (logged above) - the rest decides whether to REPLY.
+
+  // Don't reply to ourselves (loop guard)
+  if (sender[0] && _prefs.node_name[0] && strcmp(sender, _prefs.node_name) == 0) return;
+
+  // Region allowlist - reply only on the smaller sub-regions, never on the
+  // wide "de" scope (would flood too much traffic across the whole country).
+  bool region_allowed =
+    (strcmp(in_region_name, "de-nw")   == 0) ||
+    (strcmp(in_region_name, "de-west") == 0) ||
+    (strcmp(in_region_name, "de-msl")  == 0);
+  if (!region_allowed) return;
+
+  // Trigger ONLY on the body (not the sender prefix).
+  bool trigger = false;
+  size_t blen = strlen(body);
+  for (size_t i = 0; i + 4 <= blen && !trigger; i++) {
+    char a = (char)tolower((unsigned char)body[i+0]);
+    char b = (char)tolower((unsigned char)body[i+1]);
+    char c = (char)tolower((unsigned char)body[i+2]);
+    char d = (char)tolower((unsigned char)body[i+3]);
+    if ((a=='t' && b=='e' && c=='s' && d=='t') ||
+        (a=='p' && b=='i' && c=='n' && d=='g')) {
+      trigger = true;
+    }
+  }
+  if (!trigger) return;
+
+  uint32_t now_ms = millis();
+  if (_last_bot_reply_ms != 0 && (now_ms - _last_bot_reply_ms) < 5000) {
+    Serial.println(F("[BOT] reply rate-limited"));
+    return;
+  }
+  _last_bot_reply_ms = now_ms;
+
+  const char* mention = (sender[0] != 0) ? sender : "all";
+
+  // Reply text WITHOUT "pong:" prefix.
+  char reply_text[140];
+  if (path_count == 0) {
+    snprintf(reply_text, sizeof(reply_text), "@[%s] 0 hops (zero-hop), SNR %.1f dB, scope: %s",
+             mention, packet->getSNR(), in_region_name);
+  } else {
+    snprintf(reply_text, sizeof(reply_text), "@[%s] %u hops via %s, SNR %.1f dB, scope: %s",
+             mention, (unsigned)path_count, path_buf, packet->getSNR(), in_region_name);
+  }
+
+  const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
+
+  uint8_t out_buf[5 + 180];
+  uint32_t ts = getRTCClock()->getCurrentTime();
+  memcpy(out_buf, &ts, 4);
+  out_buf[4] = 0;  // TXT_TYPE_PLAIN
+  int written = snprintf((char*)&out_buf[5], sizeof(out_buf) - 5, "%s: %s", my_name, reply_text);
+  if (written < 0) return;
+  if (written > (int)(sizeof(out_buf) - 5 - 1)) written = (int)(sizeof(out_buf) - 5 - 1);
+
+  auto* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, _test_channel, out_buf, 5 + written);
+  if (!pkt) {
+    Serial.println(F("[BOT] createGroupDatagram failed"));
+    return;
+  }
+
+  // Send on the SAME region scope the request came in on (not flooded everywhere).
+  TransportKey scope;
+  int n = region_map.getTransportKeysFor(*in_region, &scope, 1);
+  if (n > 0) {
+    sendFloodScoped(scope, pkt, 200, 1);
+  } else {
+    // Should not happen since findMatch found a region; fall back to plain flood.
+    sendFlood(pkt, 200, 1);
+  }
+  Serial.printf("[BOT] CHAN_SEND scope=%s text=\"%s: %s\"\n", in_region_name, my_name, reply_text);
+}
+
+
