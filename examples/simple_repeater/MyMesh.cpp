@@ -1530,9 +1530,14 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   // Don't reply to ourselves (loop guard)
   if (sender[0] && _prefs.node_name[0] && strcmp(sender, _prefs.node_name) == 0) return;
 
+  // Requests carrying no transport code at all are answered as well, because the
+  // sender is usually unaware of it. The reply carries a hint to use a region
+  // scope: un-scoped traffic is relayed nationwide instead of within one region.
+  bool unscoped = !packet->hasTransportCodes();
+
   // Region allowlist - reply only on the smaller sub-regions, never on the
   // wide "de" scope (would flood too much traffic across the whole country).
-  bool region_allowed =
+  bool region_allowed = unscoped ||
     (strcmp(in_region_name, "de-nw")   == 0) ||
     (strcmp(in_region_name, "de-west") == 0) ||
     (strcmp(in_region_name, "de-msl")  == 0);
@@ -1572,9 +1577,11 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   snprintf(ping_id, sizeof(ping_id), "%02x%02x%02x", pkt_hash[0], pkt_hash[1], pkt_hash[2]);
 
   // Keep the reply as short as the radio allows: the page behind the link carries
-  // hop count, signal quality and the map of the route.
-  char reply_text[140];
-  snprintf(reply_text, sizeof(reply_text), "@[%s] https://ping.mcml.info/%s", mention, ping_id);
+  // hop count, signal quality and the map of the route. Only an un-scoped request
+  // gets the extra nudge, so scoped tests stay as short as before.
+  char reply_text[160];
+  snprintf(reply_text, sizeof(reply_text), "@%s - https://ping.mcml.info/%s%s",
+           mention, ping_id, unscoped ? " - use region scope!" : "");
 
   const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
 
@@ -1584,7 +1591,11 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   out_buf[4] = 0;  // TXT_TYPE_PLAIN
   int written = snprintf((char*)&out_buf[5], sizeof(out_buf) - 5, "%s: %s", my_name, reply_text);
   if (written < 0) return;
-  if (written > (int)(sizeof(out_buf) - 5 - 1)) written = (int)(sizeof(out_buf) - 5 - 1);
+  // A group datagram cannot carry more than MAX_GROUP_DATA_LENGTH bytes in total,
+  // and 5 of them are timestamp and text type. Cut here rather than lose the packet.
+  int platz = (int)MAX_GROUP_DATA_LENGTH - 5;
+  if (platz > (int)(sizeof(out_buf) - 5 - 1)) platz = (int)(sizeof(out_buf) - 5 - 1);
+  if (written > platz) { written = platz; out_buf[5 + written] = 0; }
 
   auto* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, _test_channel, out_buf, 5 + written);
   if (!pkt) {
@@ -1592,18 +1603,22 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
     return;
   }
 
-  // Send on the SAME region scope the request came in on (not flooded everywhere).
-  // Follow the node's configured path hash mode (set path.hash.mode) like every
-  // other self-originated packet, instead of forcing a single byte per hop.
-  TransportKey scope;
-  int n = region_map.getTransportKeysFor(*in_region, &scope, 1);
-  if (n > 0) {
-    sendFloodScoped(scope, pkt, 200, _prefs.path_hash_mode + 1);
-  } else {
-    // Should not happen since findMatch found a region; fall back to plain flood.
+  // Answer the same way the request arrived: on its region scope, or un-scoped if
+  // it carried none. Follow the node's configured path hash mode (set path.hash.mode)
+  // like every other self-originated packet, instead of forcing one byte per hop.
+  if (unscoped || in_region == NULL) {
     sendFlood(pkt, 200, _prefs.path_hash_mode + 1);
+  } else {
+    TransportKey scope;
+    int n = region_map.getTransportKeysFor(*in_region, &scope, 1);
+    if (n > 0) {
+      sendFloodScoped(scope, pkt, 200, _prefs.path_hash_mode + 1);
+    } else {
+      sendFlood(pkt, 200, _prefs.path_hash_mode + 1);
+    }
   }
-  Serial.printf("[BOT] CHAN_SEND scope=%s text=\"%s: %s\"\n", in_region_name, my_name, reply_text);
+  Serial.printf("[BOT] CHAN_SEND scope=%s text=\"%s: %s\"\n",
+                unscoped ? "-none-" : in_region_name, my_name, reply_text);
 }
 
 
