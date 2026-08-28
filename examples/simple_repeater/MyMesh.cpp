@@ -1563,15 +1563,18 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
 
   const char* mention = (sender[0] != 0) ? sender : "all";
 
-  // Reply text WITHOUT "pong:" prefix.
+  // Short id of the REQUEST packet. The hash covers payload type and payload only,
+  // so it stays the same at every hop and the analyzer that logs this packet ends up
+  // with the identical value - the link therefore resolves to this exact route.
+  uint8_t pkt_hash[MAX_HASH_SIZE];
+  packet->calculatePacketHash(pkt_hash);
+  char ping_id[7];
+  snprintf(ping_id, sizeof(ping_id), "%02x%02x%02x", pkt_hash[0], pkt_hash[1], pkt_hash[2]);
+
+  // Keep the reply as short as the radio allows: the page behind the link carries
+  // hop count, signal quality and the map of the route.
   char reply_text[140];
-  if (path_count == 0) {
-    snprintf(reply_text, sizeof(reply_text), "@[%s] 0 hops (zero-hop), SNR %.1f dB, scope: %s",
-             mention, packet->getSNR(), in_region_name);
-  } else {
-    snprintf(reply_text, sizeof(reply_text), "@[%s] %u hops via %s, SNR %.1f dB, scope: %s",
-             mention, (unsigned)path_count, path_buf, packet->getSNR(), in_region_name);
-  }
+  snprintf(reply_text, sizeof(reply_text), "@[%s] ping.mcml.info/%s", mention, ping_id);
 
   const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
 
