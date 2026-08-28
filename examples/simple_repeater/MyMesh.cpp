@@ -1229,8 +1229,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 
     auto* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, *ch, out_buf, 5 + written);
     if (!pkt) { strcpy(reply, "Err - createGroupDatagram failed"); return; }
-    if (nk > 0) sendFloodScoped(scope, pkt, 200, 1);
-    else        sendFlood(pkt, 200, 1);
+    if (nk > 0) sendFloodScoped(scope, pkt, 200, _prefs.path_hash_mode + 1);
+    else        sendFlood(pkt, 200, _prefs.path_hash_mode + 1);
     Serial.printf("[BOT] PUB chan=%s region=%s text=\"%s\"\n", chan_name, region_name, text);
     sprintf(reply, "OK - published %d bytes to #%s on %s", written, chan_name, region_name);
     return;
@@ -1275,8 +1275,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 
     auto* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, ch, out_buf, 5 + written);
     if (!pkt) { strcpy(reply, "Err - createGroupDatagram failed"); return; }
-    if (nk > 0) sendFloodScoped(scope, pkt, 200, 1);
-    else        sendFlood(pkt, 200, 1);
+    if (nk > 0) sendFloodScoped(scope, pkt, 200, _prefs.path_hash_mode + 1);
+    else        sendFlood(pkt, 200, _prefs.path_hash_mode + 1);
     Serial.printf("[BOT] PUB-PSK hash=%02X region=%s text=\"%s\"\n", ch.hash[0], region_name, text);
     sprintf(reply, "OK - published %d bytes to PSK-hash=%02X on %s", written, ch.hash[0], region_name);
     return;
@@ -1503,11 +1503,17 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
     body = sep + 2;
   }
 
+  // Each hop occupies getPathHashSize() bytes, so step over the path in that
+  // stride - indexing it per hop would garble routes sent with 2-byte hashes.
   uint8_t path_count = packet->getPathHashCount();
+  uint8_t path_hsize = packet->getPathHashSize();
   char path_buf[80] = {0};
   int p = 0;
-  for (uint8_t i = 0; i < path_count && p < (int)sizeof(path_buf) - 4; i++) {
-    p += snprintf(path_buf + p, sizeof(path_buf) - p, "%s%02X", i ? "-" : "", packet->path[i]);
+  for (uint8_t i = 0; i < path_count && p < (int)sizeof(path_buf) - 8; i++) {
+    if (i) p += snprintf(path_buf + p, sizeof(path_buf) - p, "-");
+    for (uint8_t b = 0; b < path_hsize && p < (int)sizeof(path_buf) - 3; b++) {
+      p += snprintf(path_buf + p, sizeof(path_buf) - p, "%02X", packet->path[i*path_hsize + b]);
+    }
   }
 
   // Determine which configured region this packet arrived on. Returns NULL if
@@ -1532,18 +1538,19 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
     (strcmp(in_region_name, "de-msl")  == 0);
   if (!region_allowed) return;
 
-  // Trigger ONLY on the body (not the sender prefix).
+  // Trigger ONLY when the body STARTS with the keyword, never mid-text.
+  // Other bots acknowledge with "@<our-name> Test OK ..." - matching that
+  // anywhere in the text made us answer their answer, ping-ponging forever.
+  const char* kw = body;
+  while (*kw == ' ' || *kw == '\t') kw++;  // tolerate leading blanks
   bool trigger = false;
-  size_t blen = strlen(body);
-  for (size_t i = 0; i + 4 <= blen && !trigger; i++) {
-    char a = (char)tolower((unsigned char)body[i+0]);
-    char b = (char)tolower((unsigned char)body[i+1]);
-    char c = (char)tolower((unsigned char)body[i+2]);
-    char d = (char)tolower((unsigned char)body[i+3]);
-    if ((a=='t' && b=='e' && c=='s' && d=='t') ||
-        (a=='p' && b=='i' && c=='n' && d=='g')) {
-      trigger = true;
-    }
+  if (strlen(kw) >= 4) {
+    char a = (char)tolower((unsigned char)kw[0]);
+    char b = (char)tolower((unsigned char)kw[1]);
+    char c = (char)tolower((unsigned char)kw[2]);
+    char d = (char)tolower((unsigned char)kw[3]);
+    trigger = (a=='t' && b=='e' && c=='s' && d=='t') ||
+              (a=='p' && b=='i' && c=='n' && d=='g');
   }
   if (!trigger) return;
 
@@ -1583,13 +1590,15 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   }
 
   // Send on the SAME region scope the request came in on (not flooded everywhere).
+  // Follow the node's configured path hash mode (set path.hash.mode) like every
+  // other self-originated packet, instead of forcing a single byte per hop.
   TransportKey scope;
   int n = region_map.getTransportKeysFor(*in_region, &scope, 1);
   if (n > 0) {
-    sendFloodScoped(scope, pkt, 200, 1);
+    sendFloodScoped(scope, pkt, 200, _prefs.path_hash_mode + 1);
   } else {
     // Should not happen since findMatch found a region; fall back to plain flood.
-    sendFlood(pkt, 200, 1);
+    sendFlood(pkt, 200, _prefs.path_hash_mode + 1);
   }
   Serial.printf("[BOT] CHAN_SEND scope=%s text=\"%s: %s\"\n", in_region_name, my_name, reply_text);
 }
