@@ -1574,7 +1574,7 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   // Keep the reply as short as the radio allows: the page behind the link carries
   // hop count, signal quality and the map of the route.
   char reply_text[140];
-  snprintf(reply_text, sizeof(reply_text), "@[%s] ping.mcml.info/%s", mention, ping_id);
+  snprintf(reply_text, sizeof(reply_text), "@[%s] https://ping.mcml.info/%s", mention, ping_id);
 
   const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
 
