@@ -944,6 +944,14 @@ void MyMesh::begin(FILESYSTEM *fs) {
         if (r) r->flags = 0;
       }
     }
+    // The country-wide "de" is registered too, otherwise findMatch() cannot name it
+    // and such tests would go unanswered. REGION_DENY_FLOOD keeps our forwarding
+    // behaviour exactly as before: the bot looks it up with mask 0 and sees it, while
+    // filterRecvFloodPacket() uses the mask and thus refuses to relay that traffic.
+    if (!region_map.findByName("de")) {
+      RegionEntry* r = region_map.putRegion("de", 0);
+      if (r) r->flags = REGION_DENY_FLOOD;
+    }
   }
 
   _fs = fs;
@@ -1534,10 +1542,11 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   // sender is usually unaware of it. The reply carries a hint to use a region
   // scope: un-scoped traffic is relayed nationwide instead of within one region.
   bool unscoped = !packet->hasTransportCodes();
+  // No scope at all, or the country-wide one: both are carried far beyond the area
+  // the test is about, so those replies carry the hint.
+  bool zu_weit = unscoped || (strcmp(in_region_name, "de") == 0);
 
-  // Region allowlist - reply only on the smaller sub-regions, never on the
-  // wide "de" scope (would flood too much traffic across the whole country).
-  bool region_allowed = unscoped ||
+  bool region_allowed = zu_weit ||
     (strcmp(in_region_name, "de-nw")   == 0) ||
     (strcmp(in_region_name, "de-west") == 0) ||
     (strcmp(in_region_name, "de-msl")  == 0);
@@ -1581,7 +1590,7 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   // gets the extra nudge, so scoped tests stay as short as before.
   char reply_text[160];
   snprintf(reply_text, sizeof(reply_text), "@%s - https://ping.mcml.info/%s%s",
-           mention, ping_id, unscoped ? " - use region scope!" : "");
+           mention, ping_id, zu_weit ? " - use region scope!" : "");
 
   const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
 
