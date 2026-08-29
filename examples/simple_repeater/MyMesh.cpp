@@ -1589,10 +1589,20 @@ void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::Gro
   // hop count, signal quality and the map of the route. Only an un-scoped request
   // gets the extra nudge, so scoped tests stay as short as before.
   char reply_text[160];
+  // A one byte hash per hop is not unique across the country, so parts of the route
+  // cannot be named afterwards. Mention it only when this request actually used one.
+  bool ein_byte = (packet->getPathHashSize() == 1);
+
+  // Phrased as a tip, not as a reprimand, and merged into one line when both apply.
+  const char* tipp = "";
+  if      (zu_weit && ein_byte) tipp = " - (Tipp: use region scope + 2 byte path)";
+  else if (zu_weit)             tipp = " - (Tipp: use region scope)";
+  else if (ein_byte)            tipp = " - (Tipp: use 2 byte path)";
+
   // The square brackets are what the clients look for to turn the name into a real
   // mention. Without them the reply is plain text and nobody gets notified.
   snprintf(reply_text, sizeof(reply_text), "@[%s] - https://ping.mcml.info/%s%s",
-           mention, ping_id, zu_weit ? " - use region scope!" : "");
+           mention, ping_id, tipp);
 
   const char* my_name = (_prefs.node_name[0] != 0) ? _prefs.node_name : "Bot";
 
